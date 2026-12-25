@@ -16,8 +16,7 @@ cd -- "$(dirname "$0")/.."
   if [ "$#" -eq 0 ]; then
     if [ "${CI-}" ]; then
       sudo apt-get update
-      sudo apt-get install -y qemu-user-static
-	  ln -s /usr/bin/qemu-aarch64-static /usr/local/bin/qemu-aarch64
+      sudo apt-get install -y qemu-user
     fi
     qemu-aarch64 ./ci/out/websocket-arm64.test -test.run=TestMask
   fi
