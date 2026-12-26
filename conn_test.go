@@ -328,6 +328,27 @@ func TestConn(t *testing.T) {
 		// No panic we're good.
 	})
 
+	// Move the deadline as it passes, then write under the new one.
+	t.Run("netConn/movedDeadline", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		n1 := websocket.NetConn(tt.ctx, c1, websocket.MessageBinary)
+		n2 := websocket.NetConn(tt.ctx, c2, websocket.MessageBinary)
+		go io.Copy(io.Discard, n2)
+
+		for i := range 20000 {
+			passes := time.Now().Add(20 * time.Microsecond)
+			n1.SetWriteDeadline(passes)
+			for time.Now().Before(passes) {
+			}
+			n1.SetWriteDeadline(time.Now().Add(time.Hour))
+			_, err := n1.Write([]byte("hello"))
+			if err != nil {
+				t.Fatalf("write %d: %v", i, err)
+			}
+		}
+	})
+
 	t.Run("wsjson", func(t *testing.T) {
 		tt, c1, c2 := newConnTest(t, nil, nil)
 

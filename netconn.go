@@ -6,7 +6,7 @@ import (
 	"io"
 	"math"
 	"net"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -58,37 +58,8 @@ func NetConn(ctx context.Context, c *Conn, msgType MessageType) net.Conn {
 	nc.writeCtx, nc.writeCancel = context.WithCancel(ctx)
 	nc.readCtx, nc.readCancel = context.WithCancel(ctx)
 
-	nc.writeTimer = time.AfterFunc(math.MaxInt64, func() {
-		if !nc.writeMu.tryLock() {
-			// If the lock cannot be acquired, then there is an
-			// active write goroutine and so we should cancel the context.
-			nc.writeCancel()
-			return
-		}
-		defer nc.writeMu.unlock()
-
-		// Prevents future writes from writing until the deadline is reset.
-		nc.writeExpired.Store(1)
-	})
-	if !nc.writeTimer.Stop() {
-		<-nc.writeTimer.C
-	}
-
-	nc.readTimer = time.AfterFunc(math.MaxInt64, func() {
-		if !nc.readMu.tryLock() {
-			// If the lock cannot be acquired, then there is an
-			// active read goroutine and so we should cancel the context.
-			nc.readCancel()
-			return
-		}
-		defer nc.readMu.unlock()
-
-		// Prevents future reads from reading until the deadline is reset.
-		nc.readExpired.Store(1)
-	})
-	if !nc.readTimer.Stop() {
-		<-nc.readTimer.C
-	}
+	nc.writeDeadline = newDeadline(nc.writeMu, nc.writeCancel)
+	nc.readDeadline = newDeadline(nc.readMu, nc.readCancel)
 
 	return nc
 }
@@ -97,27 +68,94 @@ type netConn struct {
 	c       *Conn
 	msgType MessageType
 
-	writeTimer   *time.Timer
-	writeMu      *mu
-	writeExpired atomic.Int64
-	writeCtx     context.Context
-	writeCancel  context.CancelFunc
+	writeDeadline *deadline
+	writeMu       *mu
+	writeCtx      context.Context
+	writeCancel   context.CancelFunc
 
-	readTimer   *time.Timer
-	readMu      *mu
-	readExpired atomic.Int64
-	readCtx     context.Context
-	readCancel  context.CancelFunc
-	readEOFed   bool
-	reader      io.Reader
+	readDeadline *deadline
+	readMu       *mu
+	readCtx      context.Context
+	readCancel   context.CancelFunc
+	readEOFed    bool
+	reader       io.Reader
+}
+
+// deadline is the read or the write deadline of a netConn.
+type deadline struct {
+	// callMu is held by the read or write the deadline bounds.
+	callMu *mu
+	// cancel ends that read or write, and the connection with it.
+	cancel context.CancelFunc
+	timer  *time.Timer
+
+	// mu orders set and expire, neither of which blocks.
+	mu sync.Mutex
+	// at is when the deadline passes.
+	at time.Time
+	// expired fails reads or writes until the deadline is set again.
+	expired bool
+}
+
+func newDeadline(callMu *mu, cancel context.CancelFunc) *deadline {
+	d := &deadline{callMu: callMu, cancel: cancel}
+	d.timer = time.AfterFunc(math.MaxInt64, d.expire)
+	d.timer.Stop()
+	return d
+}
+
+// set moves the deadline to t, or removes it when t is zero.
+func (d *deadline) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.expired = false
+	if t.IsZero() {
+		d.at = time.Time{}
+		d.timer.Stop()
+		return
+	}
+	dur := max(time.Until(t), 1)
+	d.at = time.Now().Add(dur)
+	d.timer.Reset(dur)
+}
+
+// expire runs when the timer fires.
+func (d *deadline) expire() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	// The timer can fire just before set moves the deadline and get here
+	// after it, when the active call is one the new deadline bounds.
+	if d.at.IsZero() || time.Now().Before(d.at) {
+		return
+	}
+
+	if !d.callMu.tryLock() {
+		// If the lock cannot be acquired, then there is an active read or
+		// write goroutine and so we should cancel the context.
+		d.cancel()
+		return
+	}
+	defer d.callMu.unlock()
+
+	// Prevents future reads or writes until the deadline is reset.
+	d.expired = true
+}
+
+// passed reports whether the deadline passed with no active call.
+func (d *deadline) passed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.expired
 }
 
 var _ net.Conn = &netConn{}
 
 func (nc *netConn) Close() error {
-	nc.writeTimer.Stop()
+	nc.writeDeadline.timer.Stop()
 	nc.writeCancel()
-	nc.readTimer.Stop()
+	nc.readDeadline.timer.Stop()
 	nc.readCancel()
 	return nc.c.Close(StatusNormalClosure, "")
 }
@@ -126,7 +164,7 @@ func (nc *netConn) Write(p []byte) (int, error) {
 	nc.writeMu.forceLock()
 	defer nc.writeMu.unlock()
 
-	if nc.writeExpired.Load() == 1 {
+	if nc.writeDeadline.passed() {
 		return 0, fmt.Errorf("failed to write: %w", context.DeadlineExceeded)
 	}
 
@@ -154,7 +192,7 @@ func (nc *netConn) Read(p []byte) (int, error) {
 }
 
 func (nc *netConn) read(p []byte) (int, error) {
-	if nc.readExpired.Load() == 1 {
+	if nc.readDeadline.passed() {
 		return 0, fmt.Errorf("failed to read: %w", context.DeadlineExceeded)
 	}
 
@@ -205,29 +243,11 @@ func (nc *netConn) SetDeadline(t time.Time) error {
 }
 
 func (nc *netConn) SetWriteDeadline(t time.Time) error {
-	nc.writeExpired.Store(0)
-	if t.IsZero() {
-		nc.writeTimer.Stop()
-	} else {
-		dur := time.Until(t)
-		if dur <= 0 {
-			dur = 1
-		}
-		nc.writeTimer.Reset(dur)
-	}
+	nc.writeDeadline.set(t)
 	return nil
 }
 
 func (nc *netConn) SetReadDeadline(t time.Time) error {
-	nc.readExpired.Store(0)
-	if t.IsZero() {
-		nc.readTimer.Stop()
-	} else {
-		dur := time.Until(t)
-		if dur <= 0 {
-			dur = 1
-		}
-		nc.readTimer.Reset(dur)
-	}
+	nc.readDeadline.set(t)
 	return nil
 }
